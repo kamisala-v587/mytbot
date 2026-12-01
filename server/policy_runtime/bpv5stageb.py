@@ -28,6 +28,7 @@ from lerobot.transforms.core import NormalizeTransformFn, ResizeImagesWithPadFn,
 from lerobot.utils.constants import ACTION, OBS_STATE
 
 import lerobot.policies.BPV5StageB.configuration_bpv5stageb  # noqa: F401
+import lerobot.policies.BPV5StageB.configuration_bpv5stageb_v2  # noqa: F401
 
 from .base import PolicyAdapter, PreparedSample
 from .bpvav2 import fixed_bp_video_cache_dir, load_bp_task_sources
@@ -46,10 +47,25 @@ SLOTS = tuple(NATIVE_ALOHA_SLOTS)  # 14 native dims -> 80-D indices
 
 
 def _robotwin_leaf(task_or_cs: str) -> str:
+    """Legacy single leaf: one RoboTwin-2.0 cache per task, not per candidate set."""
     base = str(task_or_cs).split("__", 1)[0]
     if base.endswith("_bp"):
         base = base[:-3]
     return f"robotwin/{base}/aloha-agilex_clean_50"
+
+
+def _robotwin25_leaf(task_or_cs: str) -> str:
+    """DamnTwin P5 leaf. Routing passes safe_key(candidate set):
+
+    place_shoe_bp/I1/L2/toe_left -> place_shoe_bp__I1__L2__toe_left
+    cache: robotwin25/place_shoe_bp/I1_L2_toe_left
+    """
+    parts = str(task_or_cs).split("__")
+    if len(parts) < 2 or not parts[0].endswith("_bp"):
+        raise ValueError(
+            f"bpv5_stageb_v2 demo selection expects a candidate-set key, got {task_or_cs!r}"
+        )
+    return f"robotwin25/{parts[0]}/{'_'.join(parts[1:])}"
 
 
 def _pad_state14_to_80(state14: np.ndarray) -> np.ndarray:
@@ -71,11 +87,15 @@ def _slice_80_to_14(action80: np.ndarray) -> np.ndarray:
 class BPV5StageBAdapter(PolicyAdapter):
     name = "bpv5_stageb"
     family = "bp"
-    aliases = ("bpv5_stageb", "bpv5stageb")
+    aliases = ("bpv5_stageb", "bpv5stageb", "bpv5_stageb_v2", "bpv5stageb_v2")
 
     def _check_type(self) -> None:
-        if self.config.type != "bpv5_stageb":
+        if self.config.type not in {"bpv5_stageb", "bpv5_stageb_v2"}:
             raise ValueError(f"POLICY=bpv5_stageb but checkpoint type={self.config.type!r}")
+
+    @property
+    def _per_candidate_set(self) -> bool:
+        return self.config.type == "bpv5_stageb_v2"
 
     def before_policy_init(self) -> None:
         # Serving never continues Stage A load / LoRA train flags from the training JSON.
@@ -114,7 +134,15 @@ class BPV5StageBAdapter(PolicyAdapter):
             ACTION: {k: np.asarray(raw["action_80D"][k], dtype=np.float32) for k in ("min", "max", "mean", "std")}
         }
         self.target_action_dim = 80  # unnormalize in 80-D; postprocess slices to 14
-        self.resize_fn = ResizeImagesWithPadFn(height=self.args.resize_size, width=self.args.resize_size)
+        image_size = int(self.args.resize_size)
+        if self._per_candidate_set:
+            trained = None
+            dataset_cfg = getattr(self.train_cfg, "dataset", None) if self.train_cfg is not None else None
+            if dataset_cfg is not None:
+                trained = getattr(dataset_cfg, "image_size", None)
+            image_size = int(trained or 448)
+        self.image_size = image_size
+        self.resize_fn = ResizeImagesWithPadFn(height=image_size, width=image_size)
         self.normalize_state_fn = NormalizeTransformFn(
             selected_keys=[OBS_STATE], mode="mean_std", norm_stats=self.state_stats
         )
@@ -125,7 +153,12 @@ class BPV5StageBAdapter(PolicyAdapter):
         delta = meta.get("delta_mask")
         self.delta_mask = np.asarray(delta, dtype=np.float32) if delta is not None else None
         self._stats_path = stats_path
-        logging.info("bpv5_stageb stats=%s action_layout=80d->14 slots", stats_path)
+        logging.info(
+            "bpv5_stageb stats=%s action_layout=80d->14 slots image_size=%s per_candidate_set=%s",
+            stats_path,
+            self.image_size,
+            self._per_candidate_set,
+        )
 
     def setup_policy(self) -> None:
         dataset_cfg = getattr(self.train_cfg, "dataset", None)
@@ -162,7 +195,11 @@ class BPV5StageBAdapter(PolicyAdapter):
         self._metadata_extra = {
             "bp_mapping_path": str(self.mapping_path),
             "bp_demo_cache_dir": str(self.demo_root),
-            "bp_demo_leaf": "robotwin/<task>/aloha-agilex_clean_50",
+            "bp_demo_leaf": (
+                "robotwin25/<task>_bp/<candidate_set>"
+                if self._per_candidate_set
+                else "robotwin/<task>/aloha-agilex_clean_50"
+            ),
             "action_layout": "80d->14 via NATIVE_ALOHA_SLOTS",
             "expert_v_obs": bool(getattr(self.config, "expert_v_obs", True)),
             "required_image_history": 1,
@@ -202,7 +239,7 @@ class BPV5StageBAdapter(PolicyAdapter):
     def _pool(self, task: str) -> tuple[str, Path, list[int]]:
         if task in self._pools:
             return self._pools[task]
-        leaf = _robotwin_leaf(task)
+        leaf = _robotwin25_leaf(task) if self._per_candidate_set else _robotwin_leaf(task)
         cache_dir = self.demo_root / leaf
         if not cache_dir.is_dir():
             raise FileNotFoundError(f"bpv5_stageb: no P5 leaf for task={task!r} -> {cache_dir}")

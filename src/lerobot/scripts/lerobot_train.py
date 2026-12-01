@@ -691,6 +691,7 @@ def update_policy(
     train_metrics.loss = loss.item()
     for metric_name in (
         "loss_action",
+        "loss_query",
         "loss_align",
         "loss_align_w",
         "loss_video",
@@ -857,6 +858,9 @@ def _format_train_status_line(
         loss_parts.append(f"action:{loss_action:.3f}")
         if "loss_action_w" in loss_overrides:
             loss_parts.append(f"action_w:{loss_overrides['loss_action_w']:.3f}")
+    if "loss_query" in train_tracker.metrics:
+        loss_query = loss_overrides.get("loss_query", _meter_avg_or_val(train_tracker.loss_query))
+        loss_parts.append(f"query:{loss_query:.3f}")
     if "loss_video" in train_tracker.metrics:
         loss_video = loss_overrides.get("loss_video", _meter_avg_or_val(train_tracker.loss_video))
         loss_parts.append(f"video:{loss_video:.3f}")
@@ -1267,6 +1271,9 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
     else:
         dataloader_kwargs["in_order"] = cfg.dataloader_in_order
     logging.info("DataLoader in_order=%s", cfg.dataloader_in_order)
+    collate_fn = getattr(dataset, "collate_fn", None)
+    if collate_fn is not None:
+        dataloader_kwargs["collate_fn"] = collate_fn
     dataloader = torch.utils.data.DataLoader(**dataloader_kwargs)
     # optional dataset-defined held-out generation monitor, run after every checkpoint save (bpv4cdx HOM)
     heldout_monitor = dataset.make_heldout_monitor() if callable(getattr(dataset, "make_heldout_monitor", None)) else None
@@ -1429,6 +1436,9 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
             "update_s": AverageMeter("updt_s", ":.3f"),
             "dataloading_s": AverageMeter("data_s", ":.3f"),
         }
+        if cfg.policy.type == "bpv5ex":
+            train_metrics["loss_action"] = AverageMeter("action", ":.3f")
+            train_metrics["loss_query"] = AverageMeter("query", ":.3f")
         if cfg.policy.type == "bpv5_qformer":
             # data_s = mean worker __getitem__ (cache + frames + transform).
             # wait_s = main-process next() stall; the rest are the same sample, split by stage.
@@ -1567,6 +1577,7 @@ def train(cfg: TrainPipelineConfig, accelerator: Accelerator | None = None):
                 for name, value in {
                     "loss": _meter_avg_or_val(train_tracker.loss) if "loss" in train_tracker.metrics else None,
                     "loss_action": _meter_avg_or_val(train_tracker.loss_action) if "loss_action" in train_tracker.metrics else None,
+                    "loss_query": _meter_avg_or_val(train_tracker.loss_query) if "loss_query" in train_tracker.metrics else None,
                     "loss_align": _meter_avg_or_val(train_tracker.loss_align) if "loss_align" in train_tracker.metrics else None,
                     "loss_align_w": _meter_avg_or_val(train_tracker.loss_align_w) if "loss_align_w" in train_tracker.metrics else None,
                     "loss_video": _meter_avg_or_val(train_tracker.loss_video) if "loss_video" in train_tracker.metrics else None,

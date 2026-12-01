@@ -24,6 +24,7 @@ LOSS_LOG_PREFIX_COLUMNS = ("step", "timestamp", "epochs")
 _LOSS_LOG_LOSS_ORDER = (
     "loss",
     "loss_action",
+    "loss_query",
     "loss_align",
     "loss_align_w",
     "loss_video",
@@ -231,6 +232,11 @@ def append_loss_log(log_file: Path, tracker: MetricsTracker) -> None:
     columns = loss_log_columns(tracker.metrics.keys())
     header = ",".join(columns)
 
+    if log_file.exists():
+        with log_file.open(encoding="utf-8") as f:
+            existing_header = f.readline().strip()
+        if existing_header and existing_header != header:
+            log_file = log_file.with_name(f"{log_file.stem}_parts{log_file.suffix}")
     if not log_file.exists():
         log_file.write_text(f"{header}\n", encoding="utf-8")
 

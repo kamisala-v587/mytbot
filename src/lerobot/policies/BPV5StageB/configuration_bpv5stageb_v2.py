@@ -1,8 +1,9 @@
 """Stage B v2 config.
 
-Prefix is the wall-oss chat template. The demonstration span sits after Proprioception and before
-<|im_end|>. The action expert is the q35 stack at width ratio 0.4 and has no state token.
-VLM weights come from wall-oss. Only the Q-Former is loaded from a Stage A checkpoint.
+Prefix is the wall-oss chat template. Layout is selected by ``prefix_layout`` (default keeps the
+distributed main-training order). The action expert is the q35 stack at width ratio 0.4 and has
+no state token. VLM weights come from wall-oss. Only the Q-Former is loaded from a Stage A
+checkpoint.
 """
 
 from __future__ import annotations
@@ -18,6 +19,9 @@ from lerobot.policies.BPV5StageB.configuration_bpv5stageb import BPV5StageBDatas
 
 BPV5_STAGEB_V2 = "bpv5_stageb_v2"
 PHASES = ("short", "full")
+# default: Observation → … → Proprio → Z_demo → demo text (main / distributed full).
+# demo_before_obs: Z_demo → Observation → … → Proprio → demo text (local identity probe).
+PREFIX_LAYOUTS = ("default", "demo_before_obs")
 
 
 @DatasetConfig.register_subclass(BPV5_STAGEB_V2)
@@ -48,12 +52,16 @@ class BPV5StageBV2Config(BPV5QFormerConfig):
     state_bins: int = 255
     # Three 448 views are about 600 vision tokens. 2048 leaves room for text, bins and Z_demo.
     max_length: int = 2048
+    # Opt-in layout switch. Leave at "default" for distributed main training (stage_b_v2_full).
+    prefix_layout: str = "default"
 
     def __post_init__(self) -> None:
         self.expert_context = "full_prefix"
         super().__post_init__()
         if self.phase not in PHASES:
             raise ValueError(f"phase must be one of {PHASES}")
+        if self.prefix_layout not in PREFIX_LAYOUTS:
+            raise ValueError(f"prefix_layout must be one of {PREFIX_LAYOUTS}, got {self.prefix_layout!r}")
         if self.proprio_clip <= 0:
             raise ValueError("proprio_clip must be > 0")
         if self.state_bins < 2:

@@ -96,8 +96,8 @@ class BPV5QFormerDatasetConfig(DatasetConfig):
             raise ValueError("val_holdout_last_per_repo must be >= 0")
         if self.action_layout not in {"action80d", "native14_pad32", "native14_scatter80"}:
             raise ValueError("action_layout must be action80d, native14_pad32, or native14_scatter80")
-        if self.delta_mode not in {"bpv5_80d", "state_mask", "tbot_aloha"}:
-            raise ValueError("delta_mode must be bpv5_80d, state_mask, or tbot_aloha")
+        if self.delta_mode not in {"bpv5_80d", "gakia", "state_mask", "tbot_aloha"}:
+            raise ValueError("delta_mode must be bpv5_80d, gakia, state_mask, or tbot_aloha")
         if self.action_layout.startswith("native14_") and not self.stats_file:
             raise ValueError(f"{self.action_layout} requires dataset.stats_file (tbot 14-D stats.json)")
         if self.action_layout == "native14_pad32" and (

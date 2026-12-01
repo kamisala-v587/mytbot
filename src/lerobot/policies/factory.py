@@ -140,6 +140,10 @@ def get_policy_class(name: str) -> type[PreTrainedPolicy]:
         from lerobot.policies.BPV5QFormer.modeling_bpv5qformer import BPV5QFormerPolicy
 
         return BPV5QFormerPolicy
+    elif name == "bpv5ex":
+        from lerobot.policies.BPV5EX.modeling_bpv5ex import BPV5EXPolicy
+
+        return BPV5EXPolicy
     elif is_bpv5_stageb_v2(name):
         from lerobot.policies.BPV5StageB.modeling_bpv5stageb_v2 import BPV5StageBV2Policy
 

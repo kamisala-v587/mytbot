@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import logging
 import operator
+import os
 import time
 from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import overload
 
@@ -213,6 +215,7 @@ def build_partner_map(
     tier_overrides: dict[str, str] | None = None,
     storage: str = "list",
     timing: bool = False,
+    l1_fallback: bool = True,
 ) -> tuple[dict[tuple[str, int], Sequence[int]], dict[str, int]]:
     """Map (rel, query_ep) → partner episode ids under M1.
 
@@ -231,20 +234,42 @@ def build_partner_map(
     setup_started = time.perf_counter() if timing else 0.0
 
     # Precompute texts only for L1 leaves that appear in items.
+    # Episode order inside a leaf stays sequential; threads only split leaves.
     text_by_ep: dict[str, dict[int, str | None]] = {}
     l1_by_text: dict[str, dict[str, list[int]]] = {}
+    l1_rels: list[str] = []
+    seen_l1: set[str] = set()
     for rel, _ep, _ in items:
-        if pairing_tier(rel, tier_overrides) != "L1":
+        if pairing_tier(rel, tier_overrides) != "L1" or rel in seen_l1:
             continue
-        if rel in text_by_ep:
-            continue
+        seen_l1.add(rel)
+        l1_rels.append(rel)
+
+    def _load_l1(rel: str) -> tuple[str, dict[int, str | None], dict[str, list[int]]]:
         pool = [int(e) for e in pool_eps.get(rel, [])]
-        text_by_ep[rel] = _l1_text_by_ep(rel, pool)
+        texts = _l1_text_by_ep(rel, pool)
         buckets: dict[str, list[int]] = defaultdict(list)
-        for ep, key in text_by_ep[rel].items():
+        for ep, key in texts.items():
             if key is not None:
                 buckets[key].append(ep)
-        l1_by_text[rel] = buckets
+        return rel, texts, buckets
+
+    workers = max(1, int(os.environ.get("BPV5_L1_THREADS", "1") or "1"))
+    if workers > 1 and len(l1_rels) > 1:
+        logging.info("bpv5 L1 text load: %d leaves, threads=%d", len(l1_rels), workers)
+        done = 0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for rel, texts, buckets in pool.map(_load_l1, l1_rels):
+                text_by_ep[rel] = texts
+                l1_by_text[rel] = buckets
+                done += 1
+                if done == 1 or done % 200 == 0 or done == len(l1_rels):
+                    logging.info("bpv5 L1 text load %d/%d", done, len(l1_rels))
+    else:
+        for rel in l1_rels:
+            rel, texts, buckets = _load_l1(rel)
+            text_by_ep[rel] = texts
+            l1_by_text[rel] = buckets
 
     if timing:
         logging.info("bpv5 stage B M1 L1 setup elapsed=%.6fs", time.perf_counter() - setup_started)
@@ -276,6 +301,9 @@ def build_partner_map(
             bucket = l1_by_text[rel].get(key, []) if key is not None else []
             # Prefer L1; if text unusable or bucket too small, fall back to L0 (same leaf).
             if key is None or len(bucket) < int(min_bucket):
+                if not l1_fallback:
+                    dropped[f"{source_of(rel)}:L1_dropped"] += 1
+                    continue
                 dropped[f"{source_of(rel)}:L1_to_L0"] += 1
                 bucket = pool
                 used_tier = "L0"

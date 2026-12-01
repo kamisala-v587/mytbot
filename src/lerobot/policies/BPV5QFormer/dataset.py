@@ -321,6 +321,11 @@ class BPV5QFormerDataset(torch.utils.data.Dataset):
         cfg = self.cfg
         rel, ep_idx, _ = self.items[i]
         a_mean, a_std, s_mean, s_std, a_mask, _s_mask, d_mask = self.norm(rel)
+        if D.DELTA_MODE == "gakia" and rel.startswith("agibot/") and len(action) > 1:
+            # Gakia stats for AgiBot use the next measured joint/EEF state as the arm target.
+            action = np.array(action, copy=True)
+            arm = np.r_[0:16, 40:56]
+            action[:-1, arm] = state[1:, arm]
         a_mask = a_mask.copy()
         for dim in cfg.drop_action_slots or ():
             a_mask[int(dim)] = False

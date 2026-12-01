@@ -5,6 +5,10 @@
 #   CUDA_VISIBLE_DEVICES=0,1,2,3 bash tools/bpv5/train_stage_b.sh b3
 #   CUDA_VISIBLE_DEVICES=0,1,2,3 bash tools/bpv5/train_stage_b.sh v2_short
 #   CUDA_VISIBLE_DEVICES=0,1,2,3 bash tools/bpv5/train_stage_b.sh v2_full
+#   CUDA_VISIBLE_DEVICES=0,1,2,3 NUM_GPUS=4 bash tools/bpv5/train_stage_b.sh v2_post_damntwin
+#   CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 NUM_GPUS=8 bash tools/bpv5/train_stage_b.sh v2_damntwin
+#   CUDA_VISIBLE_DEVICES=0,1,2,3 NUM_GPUS=4 bash tools/bpv5/train_stage_b.sh v2_full_demo_before
+# 八卡分布式 DamnTwin（推荐）：bash tools/bpv5/train_damntwin_8gpu.sh
 # B-2 / B-3 need policy.pretrained_path in the config (previous phase pretrained_model).
 # B-1 needs policy.stage_a_checkpoint.
 set -euo pipefail
@@ -37,6 +41,10 @@ case "$VARIANT" in
   b3) CONFIG=${CONFIG:-configs/bpv5/stage_b/v1/stage_b3.jsonc}; NAME=b3; PORT=${PORT:-29712} ;;
   v2_short) CONFIG=${CONFIG:-configs/bpv5/stage_b/v2/stage_b_v2_short.jsonc}; NAME=v2_short; PORT=${PORT:-29730} ;;
   v2_full) CONFIG=${CONFIG:-configs/bpv5/stage_b/v2/stage_b_v2_full.jsonc}; NAME=v2_full; PORT=${PORT:-29731} ;;
+  v2_post_damntwin) CONFIG=${CONFIG:-configs/bpv5/stage_b/v2/stage_b_v2_post_damntwin.jsonc}; NAME=v2_post_damntwin; PORT=${PORT:-29732} ;;
+  v2_damntwin) CONFIG=${CONFIG:-configs/bpv5/stage_b/v2/stage_b_v2_damntwin.jsonc}; NAME=v2_damntwin; PORT=${PORT:-29734} ;;
+  v2_full_demo_before) CONFIG=${CONFIG:-configs/bpv5/stage_b/v2/stage_b_v2_full_demo_before.jsonc}; NAME=v2_full_demo_before; PORT=${PORT:-29733} ;;
+  bpv5ex) CONFIG=${CONFIG:-configs/bpv5/bpv5ex_pretrain.jsonc}; NAME=bpv5ex; PORT=${PORT:-29740}; export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True ;;
   *)  CONFIG=$VARIANT; NAME=$(basename "$CONFIG" .jsonc); PORT=${PORT:-29710} ;;
 esac
 [ -f "$CONFIG" ] || { echo "missing config: $CONFIG"; exit 1; }
@@ -53,7 +61,8 @@ fi
 MIXED_PRECISION=${MIXED_PRECISION:-no}
 
 case "$VARIANT" in
-  v2_short|v2_full) LOG_DIR=$REPO/outputs/BPv5/bv2/logs ;;
+  v2_short|v2_full|v2_post_damntwin|v2_damntwin|v2_full_demo_before) LOG_DIR=$REPO/outputs/BPv5/bv2/logs ;;
+  bpv5ex) LOG_DIR=$REPO/outputs/BPV5EX/logs ;;
   *) LOG_DIR=$REPO/outputs/BPv5/stage_b/logs ;;
 esac
 mkdir -p "$LOG_DIR"

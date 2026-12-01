@@ -9,6 +9,7 @@ action - noise.
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 
 import torch
@@ -16,7 +17,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from lerobot.policies.BPV4CDX.modeling_bpv4cdx import TemporalVideoQFormer
-from lerobot.policies.BPV5QFormer.modeling_bpv5qformer import ae3_flow_loss, masked_flow_loss_dims
+from lerobot.policies.BPV5QFormer.modeling_bpv5qformer import (
+    ae3_flow_loss,
+    masked_flow_loss_dims,
+    per_trajectory_flow_loss,
+)
 from lerobot.policies.BPV5StageB.configuration_bpv5stageb_v2 import BPV5StageBV2Config
 from lerobot.policies.BPV5StageB.modeling_bpv5stageb import BPV5StageBPolicy, _checkpoint_file
 from lerobot.policies.q35.modeling_q35 import Q35Model, Q35Policy, debug_check_finite
@@ -26,11 +31,18 @@ from lerobot.utils.constants import ACTION, OBS_STATE
 
 ACTION_DIM_MASK = "action.dim_mask"
 CAMERAS = ("face_view", "left_wrist_view", "right_wrist_view")
+# Default layout: Observation first; Z_demo after proprioception.
 HEAD = "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nObservation:"
 AFTER_CURRENT = "\nPredict the next action in robot action.\nProprioception: "
 AFTER_PROPRIO = "\nDemonstration:\n"
 AFTER_Z = "\nDemonstrated task: "
 TAIL = "\n<|im_end|>\n<|im_start|>assistant\n"
+# prefix_layout="demo_before_obs": Z_demo before Observation; demo language still after proprio.
+HEAD_DEMO_FIRST = (
+    "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nDemonstration:\n"
+)
+AFTER_Z_DEMO_FIRST = "\nObservation:"
+AFTER_PROPRIO_DEMO_FIRST = "\nDemonstrated task: "
 
 
 def proprio_bins(state: torch.Tensor, *, clip: float, bins: int) -> torch.Tensor:
@@ -182,34 +194,70 @@ class BPV5StageBV2Model(Q35Model):
             emb, tok = self._fixed(value, n, device, dtype)
             add(emb, tok, torch.ones(tok.shape, dtype=torch.bool, device=device))
 
-        text(HEAD)
-        vs_id = int(vlm.config.vision_start_token_id)
-        ve_id = int(vlm.config.vision_end_token_id)
-        cam_ok = batch["obs.camera_valid"].reshape(n, 3)
-        for c, name in enumerate(CAMERAS):
-            text(f" {name}: ")
-            span = 1 + images.shape[2] + 1
-            block = torch.cat([v_start.expand(n, 1, -1), images[:, c], v_end.expand(n, 1, -1)], dim=1)
-            tok = torch.cat(
-                [
-                    torch.full((n, 1), vs_id, dtype=torch.long, device=device),
-                    image_ids[:, c],
-                    torch.full((n, 1), ve_id, dtype=torch.long, device=device),
-                ],
-                dim=1,
+        def add_z_block():
+            add(
+                self.demo_start.to(dtype).expand(n, 1, -1),
+                torch.full((n, 1), pad_id, dtype=torch.long, device=device),
+                torch.ones(n, 1, dtype=torch.bool, device=device),
             )
-            add(block, tok, cam_ok[:, c:c + 1].expand(n, span))
-            types[-1][:, 1:-1] = 1
-        text("\nInstruction: ")
-        add(cur, cur_ids, batch["current_text.attention_mask"].reshape(n, -1).bool())
-        text(AFTER_CURRENT)
-        add(proprio, proprio_ids, proprio_ok)
-        text(AFTER_PROPRIO)
-        add(self.demo_start.to(dtype).expand(n, 1, -1), torch.full((n, 1), pad_id, dtype=torch.long, device=device), torch.ones(n, 1, dtype=torch.bool, device=device))
-        add(z, torch.full((n, z.shape[1]), pad_id, dtype=torch.long, device=device), torch.ones(n, z.shape[1], dtype=torch.bool, device=device))
-        add(self.demo_end.to(dtype).expand(n, 1, -1), torch.full((n, 1), pad_id, dtype=torch.long, device=device), torch.ones(n, 1, dtype=torch.bool, device=device))
-        text(AFTER_Z)
-        add(demo, demo_ids, batch["demo_text.attention_mask"].reshape(n, -1).bool())
+            add(
+                z,
+                torch.full((n, z.shape[1]), pad_id, dtype=torch.long, device=device),
+                torch.ones(n, z.shape[1], dtype=torch.bool, device=device),
+            )
+            add(
+                self.demo_end.to(dtype).expand(n, 1, -1),
+                torch.full((n, 1), pad_id, dtype=torch.long, device=device),
+                torch.ones(n, 1, dtype=torch.bool, device=device),
+            )
+
+        def add_cameras():
+            vs_id = int(vlm.config.vision_start_token_id)
+            ve_id = int(vlm.config.vision_end_token_id)
+            cam_ok = batch["obs.camera_valid"].reshape(n, 3)
+            for c, name in enumerate(CAMERAS):
+                text(f" {name}: ")
+                span = 1 + images.shape[2] + 1
+                block = torch.cat([v_start.expand(n, 1, -1), images[:, c], v_end.expand(n, 1, -1)], dim=1)
+                tok = torch.cat(
+                    [
+                        torch.full((n, 1), vs_id, dtype=torch.long, device=device),
+                        image_ids[:, c],
+                        torch.full((n, 1), ve_id, dtype=torch.long, device=device),
+                    ],
+                    dim=1,
+                )
+                add(block, tok, cam_ok[:, c : c + 1].expand(n, span))
+                types[-1][:, 1:-1] = 1
+
+        layout = str(getattr(self.config, "prefix_layout", "default") or "default")
+        if layout == "demo_before_obs":
+            # Demonstration(Z) → Observation → Instruction → Proprio → Demonstrated task
+            text(HEAD_DEMO_FIRST)
+            add_z_block()
+            text(AFTER_Z_DEMO_FIRST)
+            add_cameras()
+            text("\nInstruction: ")
+            add(cur, cur_ids, batch["current_text.attention_mask"].reshape(n, -1).bool())
+            text(AFTER_CURRENT)
+            add(proprio, proprio_ids, proprio_ok)
+            text(AFTER_PROPRIO_DEMO_FIRST)
+            add(demo, demo_ids, batch["demo_text.attention_mask"].reshape(n, -1).bool())
+        elif layout == "default":
+            # Observation → Instruction → Proprio → Demonstration(Z) → Demonstrated task
+            # (distributed main / stage_b_v2_full — keep this branch stable)
+            text(HEAD)
+            add_cameras()
+            text("\nInstruction: ")
+            add(cur, cur_ids, batch["current_text.attention_mask"].reshape(n, -1).bool())
+            text(AFTER_CURRENT)
+            add(proprio, proprio_ids, proprio_ok)
+            text(AFTER_PROPRIO)
+            add_z_block()
+            text(AFTER_Z)
+            add(demo, demo_ids, batch["demo_text.attention_mask"].reshape(n, -1).bool())
+        else:
+            raise ValueError(f"unsupported prefix_layout={layout!r}")
         text(TAIL)
         return torch.cat(parts, 1), torch.cat(valid, 1), torch.cat(ids, 1), torch.cat(types, 1), grid.reshape(n, 3, 3)
 
@@ -324,7 +372,7 @@ class BPV5StageBV2Policy(BPV5StageBPolicy):
             raise RuntimeError(f"phase {cfg.phase} produced no trainable parameters")
         return out
 
-    def _reduce_flow(self, batch, flow: torch.Tensor) -> torch.Tensor:
+    def _flow_masks(self, batch, flow: torch.Tensor):
         raw_dim = batch[ACTION].shape[-1]
         flow = flow[..., :raw_dim]
         step_mask = batch[ACTION_VALID_MASK].reshape(flow.shape[0], -1)
@@ -336,6 +384,10 @@ class BPV5StageBV2Policy(BPV5StageBPolicy):
                 dim_mask = dim_mask[None, :].expand(flow.shape[0], -1)
             else:
                 dim_mask = dim_mask.repeat_interleave(flow.shape[0] // int(dim_mask.shape[0]), dim=0)
+        return flow, step_mask, dim_mask
+
+    def _reduce_flow(self, batch, flow: torch.Tensor) -> torch.Tensor:
+        flow, step_mask, dim_mask = self._flow_masks(batch, flow)
         mode = str(getattr(self.config, "action_dim_mask_mode", "stats") or "stats")
         if mode == "ae3":
             return ae3_flow_loss(flow, step_mask=step_mask)
@@ -343,11 +395,55 @@ class BPV5StageBV2Policy(BPV5StageBPolicy):
             return masked_flow_loss_dims(flow, step_mask=step_mask, dim_mask=torch.ones_like(dim_mask))
         return masked_flow_loss_dims(flow, step_mask=step_mask, dim_mask=dim_mask)
 
+    def _append_sample_loss(self, batch, flow: torch.Tensor, step_mask: torch.Tensor, dim_mask: torch.Tensor) -> None:
+        # Opt-in only. Requires BPV5_SAMPLE_LOSS_DIR (set by train when policy.log_sample_loss=true).
+        log_dir = os.environ.get("BPV5_SAMPLE_LOSS_DIR")
+        if not log_dir or "query.repo" not in batch:
+            return
+        batch_size = len(batch["query.repo"])
+        per_traj, n_dims = per_trajectory_flow_loss(
+            flow.detach(), step_mask=step_mask, dim_mask=dim_mask, batch_size=batch_size
+        )
+        step = int(getattr(self, "_sample_log_step", 0)) + 1
+        self._sample_log_step = step
+        rank = int(os.environ.get("RANK", os.environ.get("LOCAL_RANK", "0")))
+        path = Path(log_dir) / f"sample_loss_rank{rank}.csv"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        new = not path.exists()
+        query_eps = batch["query.episode"].detach().cpu().tolist()
+        demo_eps = batch["demo.episode"].detach().cpu().tolist()
+        losses = per_traj.detach().float().cpu().tolist()
+        dims = n_dims.detach().float().cpu().tolist()
+        demo_repos = batch.get("demo.repo")
+        with path.open("a", encoding="utf-8") as fh:
+            if new:
+                fh.write("step,rank,loss,source,repo,robot,query_episode,demo_repo,demo_episode,n_dims\n")
+            for i, repo in enumerate(batch["query.repo"]):
+                source = str(repo).split("/", 1)[0]
+                demo_repo = demo_repos[i] if demo_repos is not None else repo
+                fh.write(
+                    f"{step},{rank},{losses[i]:.6f},{source},{repo},{batch['query.robot'][i]},"
+                    f"{int(query_eps[i])},{demo_repo},{int(demo_eps[i])},{dims[i]:.0f}\n"
+                )
+
     def forward(self, batch, *, validation_mode: str | None = None):
         del validation_mode
         losses = self.model.forward_segments(batch)
-        loss = self._reduce_flow(batch, losses["flow"])
+        flow, step_mask, dim_mask = self._flow_masks(batch, losses["flow"])
+        mode = str(getattr(self.config, "action_dim_mask_mode", "stats") or "stats")
+        if mode == "ae3":
+            loss = ae3_flow_loss(flow, step_mask=step_mask)
+            logged_mask = dim_mask
+        elif mode == "all":
+            logged_mask = torch.ones_like(dim_mask)
+            loss = masked_flow_loss_dims(flow, step_mask=step_mask, dim_mask=logged_mask)
+        else:
+            logged_mask = dim_mask
+            loss = masked_flow_loss_dims(flow, step_mask=step_mask, dim_mask=dim_mask)
         debug_check_finite("bpv5b2.loss", loss)
+        # Default off: one getattr check only; no per-traj reduction / CSV I/O.
+        if self.training and getattr(self.config, "log_sample_loss", False):
+            self._append_sample_loss(batch, flow, step_mask, logged_mask)
         logs = {
             "loss_action": float(loss.detach()),
             "bp_phase": float(self.config.phase == "full"),

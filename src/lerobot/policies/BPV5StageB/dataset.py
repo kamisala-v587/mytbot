@@ -191,6 +191,7 @@ class BPV5StageBDataset(BPV5QFormerDataset):
             "current_text.input_ids": cur_ids[None].expand(s, -1).clone(),
             "current_text.attention_mask": cur_attn[None].expand(s, -1).clone(),
             "demo.episode": torch.tensor(int(demo_ep), dtype=torch.long),
+            "demo.repo": demo_rel,
             "query.episode": torch.tensor(int(ep), dtype=torch.long),
             "query.repo": rel,
             "query.robot": str(D.info(rel).get("robot_type") or rel.split("/")[0]),

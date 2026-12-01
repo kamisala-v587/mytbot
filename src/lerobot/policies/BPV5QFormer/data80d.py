@@ -34,6 +34,8 @@ ACTION_DIM = 80
 # state slots: quaternion, gripper, and velocity targets are absolute.
 BPV5_DELTA_DIMS = tuple(range(0, 10)) + (29, 39) + tuple(range(40, 50)) + (74, 75)
 BPV5_ABS_DIMS = tuple(range(10, 17)) + tuple(range(50, 57)) + tuple(range(77, 80))
+# GakiaCleanData: joint + EE xyz + rot6d are deltas; gripper, torso, lift, head, base stay absolute.
+GAKIA_DELTA_DIMS = tuple(range(0, 16)) + tuple(range(40, 56))
 NATIVE_ALOHA_WIDTH = 14
 PAD32_DIM = 32
 # Native RoboTwin 14-D (L6, L gripper, R6, R gripper) laid into the 80-D slots (scatter80 only).
@@ -60,8 +62,8 @@ def configure(
     global ROOT, STATS, STATS_FILE, ACTION_LAYOUT, DELTA_MODE, ACTION_DIM
     if action_layout not in _LAYOUTS:
         raise ValueError(f"action_layout must be {'|'.join(sorted(_LAYOUTS))}, got {action_layout}")
-    if delta_mode not in {"bpv5_80d", "state_mask", "tbot_aloha"}:
-        raise ValueError(f"delta_mode must be bpv5_80d|state_mask|tbot_aloha, got {delta_mode}")
+    if delta_mode not in {"bpv5_80d", "gakia", "state_mask", "tbot_aloha"}:
+        raise ValueError(f"delta_mode must be bpv5_80d|gakia|state_mask|tbot_aloha, got {delta_mode}")
     if root is not None:
         ROOT = Path(root)
     if stats_root is not None:
@@ -89,6 +91,8 @@ CAMERAS: dict[str, tuple[list[str], list[str], list[str]]] = {
     "interndata": (["images.rgb.head"], ["images.rgb.hand_left", "images.rgb.hand"], ["images.rgb.hand_right"]),
     "maniparena": (["faceImg"], ["leftImg"], ["rightImg"]),
     "openneo": (["third_view"], ["left_wrist_view"], ["right_wrist_view"]),
+    # single-arm: global view as head, wrist as the left slot; side/right exteriors stay unused
+    "robochallenge": (["observation.global_image"], ["observation.wrist_image"], []),
     "robotwin": (["cam_high"], ["cam_left_wrist"], ["cam_right_wrist"]),
     # robotwin2.5_bp under cleaned_root/robotwin25/<task>/<leaf>
     "robotwin25": (["cam_high"], ["cam_left_wrist"], ["cam_right_wrist"]),
@@ -268,10 +272,32 @@ def norm_vectors(
     meta = st.get("metadata") or {}
     if "action_80D" in st:
         a, s = st["action_80D"], st["state_80D"]
-        a_mask = np.asarray(meta["action_mask"], dtype=np.float32) > 0.5
-        s_mask = np.asarray(meta["state_mask"], dtype=np.float32) > 0.5
     else:
         raise ValueError(f"unsupported stats schema in {STATS_FILE or stats_index().get(rel)}: need action_80D")
+
+    if DELTA_MODE == "gakia":
+        # Unused slots in the published files are mean 0, std 1. Real dims are not.
+        a_mean = np.asarray(a["mean"], dtype=np.float32)
+        a_std = np.asarray(a["std"], dtype=np.float32)
+        s_mean = np.asarray(s["mean"], dtype=np.float32)
+        s_std = np.asarray(s["std"], dtype=np.float32)
+        a_mask = ~((np.abs(a_mean) < 1e-6) & (np.abs(a_std - 1.0) < 1e-4))
+        s_mask = ~((np.abs(s_mean) < 1e-6) & (np.abs(s_std - 1.0) < 1e-4))
+        d_mask = np.zeros(ACTION_DIM, dtype=bool)
+        d_mask[list(GAKIA_DELTA_DIMS)] = True
+        d_mask &= s_mask
+        return (
+            a_mean,
+            np.maximum(a_std, STD_EPS),
+            s_mean,
+            np.maximum(s_std, STD_EPS),
+            a_mask,
+            s_mask,
+            d_mask,
+        )
+
+    a_mask = np.asarray(meta["action_mask"], dtype=np.float32) > 0.5
+    s_mask = np.asarray(meta["state_mask"], dtype=np.float32) > 0.5
 
     if DELTA_MODE == "bpv5_80d":
         # Production semantics must not silently inherit historical all-state delta stats.

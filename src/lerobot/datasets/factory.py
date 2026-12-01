@@ -60,6 +60,7 @@ from lerobot.policies.BPV4CDX.configuration_bpv4cdx import BPV4CDXAEConfig, BPV4
 from lerobot.policies.BPV4CDXB.configuration_bpv4cdxb import BPV4CDXBConfig, BPV4CDXBDatasetConfig
 from lerobot.policies.BPV5QFormer.configuration_bpv5qformer import BPV5QFormerConfig, BPV5QFormerDatasetConfig
 from lerobot.policies.BPV5StageB.configuration_bpv5stageb import BPV5StageBConfig, BPV5StageBDatasetConfig
+from lerobot.policies.BPV5EX.configuration_bpv5ex import BPV5EXConfig, BPV5EXDatasetConfig
 from lerobot.policies.BPV5StageB.configuration_bpv5stageb_v2 import (
     BPV5StageBV2Config,
     BPV5StageBV2DatasetConfig,
@@ -858,6 +859,12 @@ def make_dataset(cfg: TrainPipelineConfig) -> LeRobotDataset | StreamingLeRobotD
         from lerobot.policies.BPV4CDXB.dataset import make_bpv4cdxb_dataset
 
         return make_bpv4cdxb_dataset(cfg)
+    if isinstance(cfg.dataset, BPV5EXDatasetConfig):
+        if not isinstance(cfg.policy, BPV5EXConfig):
+            raise ValueError("dataset.type=bpv5ex requires policy.type=bpv5ex")
+        from lerobot.policies.BPV5EX.dataset import make_bpv5ex_dataset
+
+        return make_bpv5ex_dataset(cfg)
     if isinstance(cfg.dataset, BPV5StageBV2DatasetConfig):
         if not isinstance(cfg.policy, BPV5StageBV2Config):
             raise ValueError("dataset.type=bpv5_stageb_v2 requires policy.type=bpv5_stageb_v2")
