@@ -74,7 +74,8 @@ class BPV4CDXBDatasetConfig(DatasetConfig):
     max_buckets: int = 0  # smoke tests: only the first N buckets
     # same_task: training-time G9 monitor (matched / blank / cross-arm on held-out queries) at every checkpoint save
     heldout_monitor: bool = True
-    monitor_queries: int = 128
+    monitor_queries: int = 128  # held-out query episodes (cap)
+    monitor_frames: int = 2  # keyframes per episode; Zhenji Phase A uses 30
 
     def __post_init__(self) -> None:
         super().__post_init__()

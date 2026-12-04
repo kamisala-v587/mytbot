@@ -31,6 +31,19 @@ OUT_NAME="${6:-heldout_monitor_full_trajectory.jsonl}"
 MAX_FRAMES="${7:-32}"
 FRAME_STRIDE="${8:-50}"
 NUM_GPUS="${NUM_GPUS:-4}"
+# Physical devices. Default is 0..NUM_GPUS-1, the old four-card run.
+# HOM_GPU_IDS=2,3 uses only those cards. HOM_NUM_SHARDS plus HOM_SHARD_OFFSET
+# keep the of04 shard files when two cards take the four shards in two waves.
+if [[ -n "${HOM_GPU_IDS:-}" ]]; then
+  IFS=',' read -r -a GPU_IDS <<< "${HOM_GPU_IDS}"
+else
+  GPU_IDS=()
+  for ((g=0; g<NUM_GPUS; g++)); do
+    GPU_IDS+=("$g")
+  done
+fi
+NUM_SHARDS="${HOM_NUM_SHARDS:-${#GPU_IDS[@]}}"
+SHARD_OFFSET="${HOM_SHARD_OFFSET:-0}"
 # abc 整源不进正式 HOM。单条超过这个帧数的轨迹也不抽，避免一条超长视频占住一张卡。
 EXCLUDE_SOURCES="${EXCLUDE_SOURCES:-abc}"
 MAX_EPISODE_FRAMES="${MAX_EPISODE_FRAMES:-1200}"
@@ -38,10 +51,10 @@ LOG_DIR="$RUN/logs"
 mkdir -p "$LOG_DIR"
 STAMP=$(date +%Y%m%d_%H%M%S)
 CACHE_DIR="$RUN/hom_full_frame_cache/seed_${SEED}_ep${MAX_EP}_f${MAX_FRAMES}"
-echo "run=$RUN steps=$STEPS max_ep=$MAX_EP max_frames=$MAX_FRAMES frame_stride=$FRAME_STRIDE seed=$SEED batch=$BATCH gpus=$NUM_GPUS exclude=$EXCLUDE_SOURCES max_episode_frames=$MAX_EPISODE_FRAMES out=$OUT_NAME cache=$CACHE_DIR mse_scope=full_chunk"
+echo "run=$RUN steps=$STEPS max_ep=$MAX_EP max_frames=$MAX_FRAMES frame_stride=$FRAME_STRIDE seed=$SEED batch=$BATCH gpus=${GPU_IDS[*]} shards=${SHARD_OFFSET}..$((SHARD_OFFSET + ${#GPU_IDS[@]} - 1)) of ${NUM_SHARDS} exclude=$EXCLUDE_SOURCES max_episode_frames=$MAX_EPISODE_FRAMES out=$OUT_NAME cache=$CACHE_DIR mse_scope=full_chunk"
 
-# Rank0 builds selection first to avoid races.
-CUDA_VISIBLE_DEVICES=0 "$PY" -u - <<PY
+# Rank0 builds selection first to avoid races. Use the first listed card, not a busy one.
+CUDA_VISIBLE_DEVICES="${GPU_IDS[0]}" "$PY" -u - <<PY
 import logging
 from pathlib import Path
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -90,10 +103,22 @@ lengths = [int(val_ds.items[i][2]) for i in monitor.subset]
 print("selection", len(monitor.subset), "sources", dict(sources), "frames", min(lengths), max(lengths), "policy", policy_type, "val_items", len(val_ds))
 PY
 
+# Default keeps the old behavior. Incremental evals set HOM_OVERWRITE=0 so a new
+# step is appended and earlier steps in the shard jsonl stay put.
+OW=()
+if [[ "${HOM_OVERWRITE:-1}" != "0" ]]; then
+  OW=(--overwrite)
+fi
 PIDS=()
-for ((g=0; g<NUM_GPUS; g++)); do
-  LOG="$LOG_DIR/offline_hom_full_${STAMP}_gpu${g}.log"
-  echo "launch gpu=$g log=$LOG"
+for ((i=0; i<${#GPU_IDS[@]}; i++)); do
+  g="${GPU_IDS[$i]}"
+  shard=$((SHARD_OFFSET + i))
+  if (( shard >= NUM_SHARDS )); then
+    echo "shard $shard is outside num_shards=$NUM_SHARDS" >&2
+    exit 1
+  fi
+  LOG="$LOG_DIR/offline_hom_full_${STAMP}_gpu${g}_shard${shard}.log"
+  echo "launch gpu=$g shard=$shard/$NUM_SHARDS log=$LOG"
   CUDA_VISIBLE_DEVICES="$g" "$PY" -u -m lerobot.policies.BPV5StageB.heldout_monitor \
     --run "$RUN" \
     --full_trajectory \
@@ -103,12 +128,12 @@ for ((g=0; g<NUM_GPUS; g++)); do
     --frame_stride "$FRAME_STRIDE" \
     --seed "$SEED" \
     --batch_size "$BATCH" \
-    --shard_id "$g" \
-    --num_shards "$NUM_GPUS" \
+    --shard_id "$shard" \
+    --num_shards "$NUM_SHARDS" \
     --exclude-sources "$EXCLUDE_SOURCES" \
     --max-episode-frames "$MAX_EPISODE_FRAMES" \
     --cache_dir "$CACHE_DIR" \
-    --overwrite \
+    "${OW[@]}" \
     --out_name "$OUT_NAME" \
     >"$LOG" 2>&1 &
   PIDS+=("$!")
